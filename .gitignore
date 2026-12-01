@@ -1,0 +1,23 @@
+# Dependencies / builds
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets: OAuth client, OAuth tokens, env files
+.env
+.env.*
+!.env.example
+credentials.json
+token.json
+
+# Prompt/response logs contain real email content
+mailbrief/input/
+mailbrief/output/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.log
