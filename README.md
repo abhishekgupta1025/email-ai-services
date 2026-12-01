@@ -4,7 +4,7 @@ Two email microservices built during my internship, connected into one pipeline:
 
 | Service | Stack | Role |
 |---|---|---|
-| [`mailbrief/`](mailbrief) | Node.js, **Express**, React + Vite | Gmail summarizer: OAuth, parallel fetching, **rate-limit-aware model routing**, bounded-concurrency workers |
+| [`mailbrief/`](mailbrief) | Node.js, **Express**, React + Vite | Gmail summarizer: OAuth, parallel fetching, **rate-limit-aware model routing**, **concurrent background compression workers** |
 | [`token-reducer/`](token-reducer) | Python, **FastAPI**, LLMLingua-2, sentence-transformers | NLP token-reduction service: MIME/HTML cleaning, filler removal, LLMLingua-2 compression, semantic chunking |
 
 ## Pipeline
@@ -29,19 +29,35 @@ If the Token Reducer is down, MailBrief falls back to its original behaviour (fi
 ## Highlights
 
 - **Rate-limit-aware model routing:** a 60-second sliding window counts calls to `gemma-4-31b-it`. At 10 or more, requests route to `gemma-4-26b-a4b-it`, with per-model fallback on errors.
-- **Bounded-concurrency workers:** a small `mapLimit` pool (`Promise.race` + `Promise.all`) keeps exactly N tasks in flight. 10 Gmail fetches, 4 compressions, 2 summarization batches. Unlimited parallelism would hit free-tier 429s.
+- **Concurrent background workers:** as soon as the inbox is fetched, every email is queued for compression and a pool of 4 workers drains the queue in the background while the user reads the list. Results are cached per email as promises, so a summarize request either finds the work done or awaits the job already running, never duplicating it. Status at `GET /api/workers`.
+- **Bounded concurrency everywhere:** a `mapLimit` pool (`Promise.race` + `Promise.all`) keeps exactly N tasks in flight: 10 Gmail fetches, 2 summarization batches. Unlimited parallelism would hit free-tier 429s. The worker count (4) was chosen by benchmark (below).
 - **Full-email compression instead of truncation:** previously each email was cut at 800 chars. Now the whole email is compressed, so long emails are no longer cut off.
 - **Meaning-safe compression:** LLMLingua-2 is forced to keep negations (`not`, `cannot`, `don't`…) and digits. Without this, *"do not send the invoice"* compressed to *"send invoice"*.
 
 ## Results
 
-Measured on synthetic test emails (not real inbox data), LLMLingua-2 at rate 0.5:
+All measured on synthetic test emails (not real inbox data), LLMLingua-2 at rate 0.5, CPU.
+
+**Compression throughput** (`python token-reducer/benchmarks/throughput.py`, 60 emails, avg 730 chars):
+
+| Concurrent requests | Emails/s | p50 latency | Size reduction |
+|---|---|---|---|
+| 1 | 3.2 | 311 ms | 59.8% |
+| 2 | 3.2 | 636 ms | 59.8% |
+| **4** | **4.1** | 968 ms | 59.8% |
+| 8 | 3.6 | 2,279 ms | 59.8% |
+
+4 workers gives the best throughput (+28% over sequential); beyond that the CPU-bound model just queues. On a CUDA GPU (`LLMLINGUA_DEVICE=auto` picks it up) throughput should be far higher; not yet measured.
+
+**Background workers:** a repeat summarize of already-prefetched emails spends **0 ms** on compression (vs ~500 ms cold for 2 emails).
+
+**Two hand-written test emails** (negations, money, times):
 
 | | Before | After |
 |---|---|---|
 | Characters sent to Gemma | 1,303 (full) / 1,126 (800-char cut) | 729 (**~44% smaller** than full) |
 | Content coverage of long emails | first 800 chars only | whole email |
-| Added latency | none | ~0.2–0.5 s per email on CPU |
+| Added latency | none | ~0.3 s per email on CPU, hidden by background prefetch |
 
 Real-inbox token numbers come from `GET /api/benchmark?count=50` (see [`mailbrief/README.md`](mailbrief/README.md#measuring-it)).
 

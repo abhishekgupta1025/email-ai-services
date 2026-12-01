@@ -168,6 +168,20 @@ app.get("/api/emails", async (req, res) => {
 			console.log(`  ${i + 1}. [${e.date}] ${e.subject} — from: ${e.from}`);
 		});
 		res.json({ emails, count: emails.length });
+
+		// Start compressing in the background while the user reads the list,
+		// so /api/summarize usually finds the work already done.
+		isTokenReducerUp().then((up) => {
+			if (!up) return;
+			let queued = 0;
+			for (const email of emails) {
+				if (stripEmailBody(email.body || email.snippet).length >= MIN_CHARS_TO_COMPRESS) {
+					enqueueCompression(email);
+					queued++;
+				}
+			}
+			console.log(`[Workers] Prefetch: queued ${queued} emails for background compression`);
+		});
 	} catch (err) {
 		console.error(
 			"[Gmail Error] Exception caught in /api/emails. Detailed debug info:",
@@ -492,6 +506,7 @@ async function prepareEmailContents(emails) {
 	const stats = {
 		reducerUp,
 		compressed: 0,
+		fromBackgroundCache: 0,
 		fallback: 0,
 		fullChars: 0,
 		sentChars: 0,
@@ -503,29 +518,99 @@ async function prepareEmailContents(emails) {
 	}
 
 	const started = Date.now();
-	await mapLimit(emails, 4, async (email) => {
-		const full = stripEmailBody(email.body || email.snippet);
-		let content = null;
-		if (reducerUp && full.length >= MIN_CHARS_TO_COMPRESS) {
-			content = await compressEmailText(full);
-			if (content) stats.compressed++;
-		}
-		if (!content) {
-			if (reducerUp && full.length >= MIN_CHARS_TO_COMPRESS) stats.fallback++;
-			// Short emails go through whole; failures fall back to the legacy cut
-			content = full.length < MIN_CHARS_TO_COMPRESS ? full : cleanEmailBody(full);
-		}
-		email._content = content;
-		stats.fullChars += full.length;
-		stats.sentChars += content.length;
-	});
+	// The worker pool caps concurrency, so all emails can be requested at once.
+	await Promise.all(
+		emails.map(async (email) => {
+			const full = stripEmailBody(email.body || email.snippet);
+			let content = null;
+			if (reducerUp && full.length >= MIN_CHARS_TO_COMPRESS) {
+				if (compressionCache.has(email.id)) stats.fromBackgroundCache++;
+				content = await enqueueCompression(email);
+				if (content) stats.compressed++;
+			}
+			if (!content) {
+				if (reducerUp && full.length >= MIN_CHARS_TO_COMPRESS) stats.fallback++;
+				// Short emails go through whole; failures fall back to the legacy cut
+				content = full.length < MIN_CHARS_TO_COMPRESS ? full : cleanEmailBody(full);
+			}
+			email._content = content;
+			stats.fullChars += full.length;
+			stats.sentChars += content.length;
+		}),
+	);
 	stats.ms = Date.now() - started;
 
 	console.log(
-		`[Token Reducer] ${stats.compressed} compressed, ${stats.fallback} fell back; ${stats.fullChars} → ${stats.sentChars} chars in ${stats.ms}ms`,
+		`[Token Reducer] ${stats.compressed} compressed (${stats.fromBackgroundCache} already queued/done by background workers), ${stats.fallback} fell back; ${stats.fullChars} → ${stats.sentChars} chars in ${stats.ms}ms`,
 	);
 	return stats;
 }
+
+// ============================================================
+// BACKGROUND COMPRESSION WORKERS
+// ============================================================
+// A fixed pool of workers drains a FIFO job queue. Results are cached per
+// email id as promises, so a summarize request that arrives while a job is
+// still running simply awaits the same promise instead of duplicating work.
+
+const WORKER_COUNT = Number(process.env.COMPRESSION_WORKERS) || 4;
+const COMPRESSION_CACHE_LIMIT = 500;
+const compressionCache = new Map(); // email id -> Promise<string | null>
+const jobQueue = [];
+const workerStats = { active: 0, completed: 0, failed: 0, enqueued: 0 };
+
+function enqueueCompression(email) {
+	const cached = compressionCache.get(email.id);
+	if (cached) return cached;
+
+	let resolve;
+	const promise = new Promise((r) => {
+		resolve = r;
+	});
+	compressionCache.set(email.id, promise);
+	if (compressionCache.size > COMPRESSION_CACHE_LIMIT) {
+		// Map preserves insertion order: evict the oldest entry
+		compressionCache.delete(compressionCache.keys().next().value);
+	}
+	jobQueue.push({ id: email.id, text: stripEmailBody(email.body || email.snippet), resolve });
+	workerStats.enqueued++;
+	runWorkers();
+	return promise;
+}
+
+function runWorkers() {
+	while (workerStats.active < WORKER_COUNT && jobQueue.length > 0) {
+		const job = jobQueue.shift();
+		workerStats.active++;
+		compressEmailText(job.text)
+			.then((text) => {
+				if (text) {
+					workerStats.completed++;
+				} else {
+					workerStats.failed++;
+					compressionCache.delete(job.id); // allow a retry next time
+				}
+				job.resolve(text);
+			})
+			.finally(() => {
+				workerStats.active--;
+				runWorkers();
+			});
+	}
+}
+
+// Worker pool status (for monitoring / demos)
+app.get("/api/workers", (_req, res) => {
+	res.json({
+		workers: WORKER_COUNT,
+		active: workerStats.active,
+		queued: jobQueue.length,
+		completed: workerStats.completed,
+		failed: workerStats.failed,
+		enqueuedTotal: workerStats.enqueued,
+		cachedEmails: compressionCache.size,
+	});
+});
 
 // Count tokens with Google's tokenizer; falls back to a ~4 chars/token estimate
 async function countTokens(text, apiKey) {

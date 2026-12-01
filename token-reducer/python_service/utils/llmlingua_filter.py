@@ -6,6 +6,8 @@ bidirectional encoder trained specifically for token classification and
 prompt compression.
 """
 
+import os
+
 from llmlingua import PromptCompressor
 
 # ─── Model Setup ──────────────────────────────────────────────────────────────
@@ -14,11 +16,22 @@ _MODEL_NAME = "microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank"
 
 # Initialize global compressor
 # Using the BERT-base variant for lower memory footprint and latency
+def _pick_device() -> str:
+    """LLMLINGUA_DEVICE=cpu|cuda|auto (default auto: GPU when available)."""
+    choice = os.getenv("LLMLINGUA_DEVICE", "auto").lower()
+    if choice != "auto":
+        return choice
+    import torch
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+_DEVICE = _pick_device()
 _compressor = PromptCompressor(
     model_name=_MODEL_NAME,
     use_llmlingua2=True,
-    device_map="cpu",  # Fallback to CPU if CUDA is unavailable
+    device_map=_DEVICE,
 )
+print(f"[llmlingua] LLMLingua-2 running on {_DEVICE}")
 
 # Tokens LLMLingua-2 must never drop. Without this it removes negations
 # ("do not send the invoice" -> "send invoice"), which flips an email's meaning.

@@ -410,3 +410,13 @@ Sentence 4: "Please review before Friday."      ─┐ sim=0.68 → same chunk
 ```
 
 This ensures complete contexts stay intact, minimizing the total number of chunks needed.
+
+---
+
+## Additions for MailBrief integration
+
+- `POST /compress_text`: compress already-extracted plain text (`{text, defluff, llmlingua, compression_rate}`); used by MailBrief. `GET /health` for liveness.
+- Negations (`not`, `cannot`, `don't`…) and digits are always kept by LLMLingua-2 (`force_tokens`, `force_reserve_digit`), and the stopword stage keeps negations, so compression can't flip an email's meaning.
+- `LLMLINGUA_DEVICE=auto|cpu|cuda` (default `auto`: GPU when available).
+- Routes are plain `def`, so FastAPI runs the CPU-heavy model work in its threadpool instead of blocking the event loop.
+- Throughput benchmark: `python token-reducer/benchmarks/throughput.py` (synthetic emails; results in the root README).

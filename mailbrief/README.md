@@ -68,6 +68,7 @@ cp .env.example .env
 | `TOKEN_REDUCER_URL` | `http://127.0.0.1:8001` | Python Token Reducer service |
 | `COMPRESSION` | `on` | `off` = legacy 800-char cut, no compression |
 | `COMPRESSION_RATE` | `0.5` | Fraction of tokens LLMLingua-2 keeps |
+| `COMPRESSION_WORKERS` | `4` | Background compression workers (4 was fastest in benchmarks) |
 | `COMPRESSION_DEFLUFF` | `off` | Also strip filler/stopwords (more savings, less readable) |
 | `TOKEN_COUNT_MODEL` | `gemma-4-31b-it` | Tokenizer used by `/api/benchmark` |
 | `SAVE_LOGS` | `false` | Save prompts/responses to `input/`, `output/` (real email content) |
@@ -151,6 +152,7 @@ Gmail fetch (10 parallel)
 
 - **Before:** each email was cut to its first 800 characters, so the end of long emails was never seen.
 - **Now:** the whole email is compressed, so nothing is cut off and fewer tokens are sent.
+- **Background workers:** `/api/emails` queues every fetched email for compression right away; a pool of 4 workers (`COMPRESSION_WORKERS`) compresses them in the background while you read the inbox. `/api/summarize` reuses the finished (or in-flight) result per email. Status: `GET /api/workers`.
 - **Fallback:** if the service is down (checked once per request), MailBrief uses the old 800-char cut automatically.
 - **Negations, numbers and times are always kept** (`not`, `cannot`, `₹52,500`, `3:30 PM`) so compression doesn't flip an email's meaning.
 
@@ -178,6 +180,7 @@ Served on `http://localhost:8000` (or `PORT` in `.env`).
 | POST   | `/api/auth/logout`    | Clear saved Gmail credentials and log out         |
 | GET    | `/api/emails`         | Fetch emails in parallel from Gmail (max results) |
 | POST   | `/api/summarize`      | Compress (via Token Reducer) and summarize emails in parallel |
+| GET    | `/api/workers`        | Background compression worker pool status |
 | GET    | `/api/benchmark?count=50` | Compare tokens per email: legacy 800-char cut vs compressed full email |
 
 ---
